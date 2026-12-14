@@ -7,13 +7,14 @@ import re
 import sys
 from pathlib import Path
 
+from batch.delete import apply_deletions, format_size, plan_deletions
 from batch.rename import apply_renames, format_plan_line, plan_renames
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="batch_files",
-        description="Batch file management (rename with regex captures).",
+        description="Batch file management.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -44,6 +45,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Include dotfiles / hidden path segments",
     )
+    delete = sub.add_parser(
+        "delete-files",
+        help="Delete all regular files recursively, preserving folders (macOS)",
+        description="Includes hidden files. Preserves folders and symbolic links. "
+        "Check S3 sync completion separately before applying.",
+    )
+    delete.add_argument("--root", required=True, type=Path, help="Folder to empty recursively")
+    delete.add_argument("--apply", action="store_true", help="Permanently delete files (default is dry-run)")
     return parser
 
 
@@ -81,9 +90,35 @@ def cmd_rename(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_delete_files(args: argparse.Namespace) -> int:
+    root = args.root.expanduser().resolve()
+    try:
+        errors: list[str] = []
+        files = plan_deletions(root, errors)
+        mode = "APPLY" if args.apply else "DRY-RUN"
+        print(f"{mode}: {len(files)} file(s) under {root}")
+        for path, info in files.items():
+            print(f"DELETE  {path}  [{format_size(info.st_size)}]")
+        print(f"Total: {format_size(sum(info.st_size for info in files.values()))}", flush=True)
+        if args.apply:
+            deleted = apply_deletions(root, files, errors)
+            print(f"Deleted {deleted} file(s). Folder structure preserved.")
+        if errors:
+            for error in dict.fromkeys(errors):
+                print(f"SKIPPED under {root}: {error}", file=sys.stderr)
+            print("Incomplete: inaccessible paths were skipped; total covers listed files only.", file=sys.stderr)
+            return 1
+    except OSError as exc:
+        print(f"Deletion stopped: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "delete-files":
+        return cmd_delete_files(args)
     if args.command == "rename":
         return cmd_rename(args)
     parser.error(f"Unknown command: {args.command}")
